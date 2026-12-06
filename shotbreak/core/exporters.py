@@ -15,19 +15,6 @@ import sqlite3
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import LETTER
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import inch
-from reportlab.platypus import (
-    PageBreak,
-    Paragraph,
-    SimpleDocTemplate,
-    Spacer,
-    Table,
-    TableStyle,
-)
-
 CATEGORY_LABELS = {
     "cast": "Cast",
     "background": "Background/Extras",
@@ -257,6 +244,24 @@ def export_csv(conn: sqlite3.Connection, project_id: int) -> tuple[bytes, bytes]
 
 def export_pdf(conn: sqlite3.Connection, project_id: int) -> bytes:
     """One breakdown sheet per scene: header block + element grid by category."""
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import LETTER
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import inch
+        from reportlab.platypus import (
+            PageBreak,
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "PDF export requires reportlab. Install the PDF extra with: pip install 'shotbreak[pdf]'"
+        ) from exc
+
     project_name = _project_name(conn, project_id)
     scenes = _fetch_scenes(conn, project_id)
     scene_elements = _fetch_scene_elements(conn, project_id)

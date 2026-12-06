@@ -1,31 +1,38 @@
-"""Fade In XML (.fadein) parser — Fade In → ParsedScene objects.
+"""Fade In (.fadein) parser — integrates open-fdx-toolkit with XML fallback.
 
-Fade In Pro XML format uses lowercase type attributes (<paragraph type="scene heading">)
-and a single <text> child per paragraph. Scene headings include the scene number
-as an optional "number" attribute.
+Real Fade In Pro ``.fadein`` files are binary OSF ZIP archives containing
+``document.xml`` (parsed by ``open-fdx-toolkit``'s ``fadein_parser``).
+Plain-XML ``<document type="Fade In Pro"><content>...`` output produced by
+``shotbreak.core.exporters.export_fadein`` is also supported.
 """
 
 from __future__ import annotations
 
-import re
+import io
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
+
+import fadein_parser as _toolkit_fadein
+from fadein_parser import parse_fadein_bytes
 
 from shotbreak.core.fountain_parser import _parse_slugline as fountain_parse_slugline
 from shotbreak.core.models import ParsedScene
 
-# Fade In paragraph types
+__all__ = ["parse_fadein", "parse_fadein_bytes", "parse_file"]
+
+# Fade In XML fallback paragraph types
 SCENE_HEADING = "scene heading"
 CHARACTER = "character"
 DIALOGUE = "dialogue"
 ACTION = "action"
 TRANSITION = "transition"
+PARENTHETICAL = "parenthetical"
 
 
 def _get_text(el: ET.Element) -> str:
-    """Get text from the single <text> child element."""
-    child = el.find("text")
-    return (child.text or "").strip() if child is not None else ""
+    """Join text from all <text> child runs."""
+    return "".join("".join(t.itertext()) for t in el.findall("text")).strip()
 
 
 def _detect_narrative(slugline: str) -> str | None:
@@ -42,11 +49,23 @@ def _detect_narrative(slugline: str) -> str | None:
 
 
 def parse_fadein(text: str) -> list[ParsedScene]:
-    """Parse Fade In XML text into ParsedScene objects."""
-    if "<!DOCTYPE" in text.upper():
-        raise ValueError("Fade In XML containing a DOCTYPE is not allowed for security reasons")
+    """Parse Fade In XML text (OSF document.xml or Shotbreak Fade In XML) into scenes."""
+    upper_text = text.upper()
+    if "<!DOCTYPE" in upper_text or "<!ENTITY" in upper_text:
+        raise ValueError(
+            "Fade In XML containing DOCTYPE or ENTITY declarations is not allowed for security reasons"
+        )
+
     root = ET.fromstring(text)
-    # Root is <document type="Fade In Pro"> containing <content>
+
+    # OSF document.xml format (<document><paragraphs><para>...): delegate to open-fdx-toolkit
+    if root.find("paragraphs") is not None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("document.xml", text.encode("utf-8"))
+        return _toolkit_fadein.parse_fadein_bytes(buf.getvalue())
+
+    # Shotbreak export_fadein XML format (<document type="Fade In Pro"><content><paragraph>...)
     content = root.find("content")
     if content is None:
         return []
@@ -60,44 +79,46 @@ def parse_fadein(text: str) -> list[ParsedScene]:
 
     for para in paragraphs:
         ptype = (para.get("type") or "").lower()
-        text = _get_text(para)
-        if not text:
+        para_text = _get_text(para)
+        if not para_text:
             continue
 
         if ptype == SCENE_HEADING:
-            # Save previous scene
             if current is not None:
-                current.characters = list(set(characters))
+                current.characters = list(dict.fromkeys(characters))
                 current.body_lines = body_lines.copy()
                 current.page_eighths = max(1, round(len(body_lines) / (55 / 8)))
                 scenes.append(current)
 
-            # Start new scene
-            scene_num = para.get("number", "")
-            parsed = fountain_parse_slugline(text)
+            scene_num = (para.get("number") or "").strip()
+            parsed = fountain_parse_slugline(para_text)
+            auto_num += 1
             current = ParsedScene(
-                scene_number=scene_num or str(auto_num + 1),
+                scene_number=scene_num or str(auto_num),
                 scene_number_source="script" if scene_num else "auto",
-                slugline=text,
+                slugline=para_text,
                 interior_exterior=parsed["interior_exterior"],
                 location=parsed["location"],
                 set_name=parsed["set_name"],
                 time_of_day=parsed["time_of_day"],
-                narrative_position_hint=_detect_narrative(text),
+                narrative_position_hint=_detect_narrative(para_text),
             )
-            auto_num += 1
             characters = []
             body_lines = []
 
-        elif current is not None:
-            if ptype in (CHARACTER, DIALOGUE, ACTION, TRANSITION):
-                body_lines.append(text)
-                if ptype == CHARACTER:
-                    characters.append(text)
+        elif current is not None and ptype in (
+            CHARACTER,
+            DIALOGUE,
+            ACTION,
+            TRANSITION,
+            PARENTHETICAL,
+        ):
+            body_lines.append(para_text)
+            if ptype == CHARACTER:
+                characters.append(para_text)
 
-    # Save final scene
     if current is not None:
-        current.characters = list(set(characters))
+        current.characters = list(dict.fromkeys(characters))
         current.body_lines = body_lines.copy()
         current.page_eighths = max(1, round(len(body_lines) / (55 / 8)))
         scenes.append(current)
@@ -106,5 +127,8 @@ def parse_fadein(text: str) -> list[ParsedScene]:
 
 
 def parse_file(path: str | Path) -> list[ParsedScene]:
-    """Parse a Fade In file from disk."""
-    return parse_fadein(Path(path).read_text(encoding="utf-8"))
+    """Parse a Fade In file (.fadein ZIP archive or XML) from disk."""
+    raw_bytes = Path(path).read_bytes()
+    if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        return parse_fadein_bytes(raw_bytes)
+    return parse_fadein(raw_bytes.decode("utf-8"))

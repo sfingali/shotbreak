@@ -18,8 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 
 @dataclass
@@ -131,6 +130,43 @@ def link_setting_to_child(
     conn.commit()
 
 
+def link_effective_settings(
+    conn: sqlite3.Connection,
+    project_id: int,
+    child_type: str,
+    child_id: int,
+    location: str | None = None,
+    group: str | None = None,
+) -> int:
+    """Link all applicable global/location/group settings to a child (scene or element)."""
+    setting_ids: list[int] = [
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM setting WHERE project_id=? AND scope='global'",
+            (project_id,),
+        )
+    ]
+    if location:
+        setting_ids.extend(
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM setting WHERE project_id=? AND scope='location' AND scope_key=?",
+                (project_id, location),
+            )
+        )
+    if group:
+        setting_ids.extend(
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM setting WHERE project_id=? AND scope='group' AND scope_key=?",
+                (project_id, group),
+            )
+        )
+    for sid in setting_ids:
+        link_setting_to_child(conn, project_id, sid, child_type, child_id)
+    return len(setting_ids)
+
+
 def get_effective_settings(
     conn: sqlite3.Connection,
     project_id: int,
@@ -185,7 +221,7 @@ def get_setting(
     ).fetchone()
     if not row:
         return None
-    return Setting(**{k: row[k] for k in row.keys()})
+    return Setting(**dict(row))
 
 
 def list_stale(
@@ -233,4 +269,4 @@ def get_all_settings(
             "SELECT * FROM setting WHERE project_id=? ORDER BY scope, scope_key, key",
             (project_id,),
         ).fetchall()
-    return [Setting(**{k: r[k] for k in r.keys()}) for r in rows]
+    return [Setting(**dict(r)) for r in rows]

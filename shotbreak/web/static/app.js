@@ -19,14 +19,51 @@
     }[c]));
   }
 
+  const API_KEY_STORAGE = 'shotbreak_api_key';
+
+  function getApiKey() {
+    try {
+      return localStorage.getItem(API_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function setApiKey(key) {
+    try {
+      if (key) localStorage.setItem(API_KEY_STORAGE, key);
+      else localStorage.removeItem(API_KEY_STORAGE);
+    } catch {
+      // ignore storage failures in restricted contexts
+    }
+  }
+
+  async function apiFetch(path, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    const key = getApiKey();
+    if (key) headers['X-API-Key'] = key;
+
+    let res = await fetch(path, Object.assign({}, options, { headers }));
+    if (res.status === 401) {
+      const entered = window.prompt('Shotbreak API key required (X-API-Key):', key);
+      if (entered && entered.trim()) {
+        const cleaned = entered.trim();
+        setApiKey(cleaned);
+        const retryHeaders = Object.assign({}, options.headers || {}, { 'X-API-Key': cleaned });
+        res = await fetch(path, Object.assign({}, options, { headers: retryHeaders }));
+      }
+    }
+    return res;
+  }
+
   async function apiGet(path) {
-    const res = await fetch(path);
+    const res = await apiFetch(path);
     if (!res.ok) throw new Error(`GET ${path} failed (${res.status})`);
     return res.json();
   }
 
   async function apiPut(path, body) {
-    const res = await fetch(path, {
+    const res = await apiFetch(path, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -36,7 +73,7 @@
   }
 
   async function apiPost(path, body) {
-    const res = await fetch(path, {
+    const res = await apiFetch(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -46,7 +83,7 @@
   }
 
   async function apiPostForm(path, formData) {
-    const res = await fetch(path, { method: 'POST', body: formData });
+    const res = await apiFetch(path, { method: 'POST', body: formData });
     if (!res.ok) throw new Error(`POST ${path} failed (${res.status})`);
     return res.json();
   }
@@ -123,7 +160,7 @@
       <form id="import-form" class="panel import-form">
         <h3>Import screenplay</h3>
         <div class="import-form-row">
-          <input type="file" id="import-file" accept=".fountain,.fdx,.xml,.pdf" required>
+          <input type="file" id="import-file" accept=".fountain,.fdx,.fadein,.xml,.pdf" required>
           <input type="text" id="import-name" class="editable-field" placeholder="Project name (optional)">
           <button type="submit" class="btn" id="import-submit">Import</button>
         </div>
@@ -188,7 +225,7 @@
 
     let activeCategory = '';
     let activeSceneId = state.sceneId || null;
-    const selectedProvider = providersData.default || (providersData.providers[0]?.name || 'deepseek');
+    const selectedProvider = providersData.default || (providersData.providers[0]?.name || '');
 
     const catCounts = {};
     elements.forEach((e) => { catCounts[e.category] = (catCounts[e.category] || 0) + 1; });
@@ -210,6 +247,8 @@
         </div>
         <div class="export-group">
           <span class="export-label">Export:</span>
+          <button class="btn secondary export-btn" data-fmt="sex">MMS (.sex)</button>
+          <button class="btn secondary export-btn" data-fmt="mms10">MMS10</button>
           <button class="btn secondary export-btn" data-fmt="fdx">FDX</button>
           <button class="btn secondary export-btn" data-fmt="fadein">Fade In</button>
           <button class="btn secondary export-btn" data-fmt="csv">CSV</button>
@@ -301,6 +340,7 @@
     app.querySelectorAll('.export-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const fmt = btn.dataset.fmt;
+        const origLabel = btn.textContent;
         btn.textContent = '...';
         btn.disabled = true;
         try {
@@ -316,7 +356,7 @@
         } catch (err) {
           alert(`Export failed: ${err.message}`);
         }
-        btn.textContent = fmt.toUpperCase();
+        btn.textContent = origLabel;
         btn.disabled = false;
       });
     });
@@ -454,10 +494,16 @@
 
   async function renderElement(state) {
     const { projectId, elemId } = state;
-    const [element, project] = await Promise.all([
+    const [element, project, providersData] = await Promise.all([
       apiGet(`/api/projects/${projectId}/elements/${elemId}`),
       apiGet(`/api/projects/${projectId}`),
+      apiGet('/api/providers'),
     ]);
+
+    const selectedProvider = providersData.default || (providersData.providers[0]?.name || '');
+    const providerOptions = providersData.providers.map((p) =>
+      `<option value="${escapeHtml(p.name)}" ${p.name === selectedProvider ? 'selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(p.model)})</option>`
+    ).join('');
 
     setCrumbs([
       { label: 'Projects', href: '#/' },
@@ -472,6 +518,7 @@
       </div>
 
       <div class="toolbar">
+        ${providerOptions ? `<select class="editable-field provider-select" id="element-provider-select">${providerOptions}</select>` : ''}
         <button class="btn" id="build-bible">Build Bible</button>
         <button class="btn secondary" id="gen-descriptions">Generate Scene Descriptions</button>
         <span id="desc-status" style="margin-left:8px;font-size:12px;color:var(--text-dim);"></span>
@@ -524,11 +571,16 @@
       }
     }
 
+    function getElementProvider() {
+      const sel = document.getElementById('element-provider-select');
+      return (sel && sel.value) || selectedProvider || null;
+    }
+
     bibleBtn.addEventListener('click', async () => {
       bibleBtn.disabled = true;
       statusEl.textContent = 'Building bible…';
       try {
-        await apiPost(`/api/projects/${projectId}/elements/${elemId}/bible`, { provider: 'deepseek' });
+        await apiPost(`/api/projects/${projectId}/elements/${elemId}/bible`, { provider: getElementProvider() });
         statusEl.textContent = 'Bible built!';
         await updateElementData();
       } catch (err) {
@@ -541,7 +593,7 @@
       genBtn.disabled = true;
       statusEl.textContent = 'Generating scene descriptions…';
       try {
-        await apiPost(`/api/projects/${projectId}/elements/${elemId}/describe`, { provider: 'deepseek' });
+        await apiPost(`/api/projects/${projectId}/elements/${elemId}/describe`, { provider: getElementProvider() });
         statusEl.textContent = 'Descriptions generated!';
         await updateElementData();
       } catch (err) {
@@ -654,6 +706,16 @@
       </div>
 
       <div class="detail-section">
+        <h3>Server API Key (X-API-Key)</h3>
+        <div class="toolbar">
+          <input type="password" id="web-api-key" class="editable-field" placeholder="Optional SHOTBREAK_API_KEY" value="${escapeHtml(getApiKey())}">
+          <button class="btn secondary" id="save-api-key">Save Key</button>
+          <button class="btn secondary" id="clear-api-key">Clear</button>
+          <span id="api-key-status" style="font-size:12px;color:var(--text-dim);"></span>
+        </div>
+      </div>
+
+      <div class="detail-section">
         <h3>Raw Config (YAML)</h3>
         <textarea id="config-yaml" class="config-editor" spellcheck="false">${escapeHtml(cfg.yaml)}</textarea>
         <div style="margin-top:8px;display:flex;gap:8px;align-items:center;">
@@ -662,6 +724,18 @@
         </div>
       </div>
     `;
+
+    document.getElementById('save-api-key').addEventListener('click', () => {
+      const val = document.getElementById('web-api-key').value.trim();
+      setApiKey(val);
+      document.getElementById('api-key-status').textContent = val ? 'Stored in browser localStorage.' : 'Cleared.';
+    });
+
+    document.getElementById('clear-api-key').addEventListener('click', () => {
+      document.getElementById('web-api-key').value = '';
+      setApiKey('');
+      document.getElementById('api-key-status').textContent = 'Cleared.';
+    });
 
     document.getElementById('save-config').addEventListener('click', async () => {
       const yaml = document.getElementById('config-yaml').value;

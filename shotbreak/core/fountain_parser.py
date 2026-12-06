@@ -170,7 +170,7 @@ def _estimate_page_eighths(body_lines: list[str]) -> int:
     if not body_lines:
         return 1
     # Count non-empty lines
-    line_count = sum(1 for l in body_lines if l.strip())
+    line_count = sum(1 for line in body_lines if line.strip())
     eighths = max(1, round(line_count / (55 / 8)))
     return min(eighths, 64)  # cap at 8 pages
 
@@ -182,6 +182,12 @@ def _is_character_cue(line: str) -> bool:
         return False
     # Must be uppercase, possibly with (O.S.), (V.O.), (CONT'D), ^ for dual dialogue
     cue = re.sub(r"\^$", "", stripped).strip()
+    name_part = re.sub(r"\s*\([^)]*\)\s*$", "", cue).strip()
+    if not name_part or not any(ch.isalpha() for ch in name_part):
+        return False
+    # Avoid misclassifying all-caps action lines like "BANG BANG." or "STOP!" as character cues
+    if re.search(r"[!?]$", name_part) or (name_part.endswith(".") and " " in name_part):
+        return False
     return bool(re.match(r"^[A-Z][A-Z0-9\s\.']{1,40}(?:\s*\([^)]*\))?$", cue))
 
 
@@ -264,7 +270,7 @@ def parse_fountain(text: str, lang: str = "en") -> list[ParsedScene]:
                     set_name=parsed["set_name"],
                     time_of_day=parsed["time_of_day"],
                     body_lines=current_body[:],
-                    characters=list(set(current_chars)),
+                    characters=list(dict.fromkeys(current_chars)),
                     page_eighths=eighths,
                     has_dual_dialogue=dual_dialogue,
                     is_montage=is_montage,
@@ -288,16 +294,10 @@ def parse_fountain(text: str, lang: str = "en") -> list[ParsedScene]:
             i += 1
             continue
 
-        # Skip boneyard blocks
+        # Skip boneyard blocks (handles both single-line and multi-line /* ... */)
         if stripped.startswith("/*"):
-            # Skip until */
             while i < len(lines) and "*/" not in lines[i]:
                 i += 1
-            i += 1
-            continue
-
-        # Single-line boneyard
-        if stripped.startswith("/*") and "*/" in stripped:
             i += 1
             continue
 
@@ -342,13 +342,21 @@ def parse_fountain(text: str, lang: str = "en") -> list[ParsedScene]:
         if is_dual:
             dual_dialogue = True
 
-        # Character cue
+        # Character cue (must be followed by dialogue or parenthetical on the next line)
         if _is_character_cue(stripped):
-            cue = stripped.rstrip("^").strip()
-            current_chars.append(cue)
-            current_body.append(line)
-            i += 1
-            continue
+            next_line = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if (
+                next_line
+                and not _is_slugline(next_line, lang)
+                and not _is_transition(next_line)
+                and next_line != "==="
+                and not next_line.startswith(("[[", "/*", "#", "="))
+            ):
+                cue = stripped.rstrip("^").strip()
+                current_chars.append(cue)
+                current_body.append(line)
+                i += 1
+                continue
 
         # Parenthetical
         if _is_parenthetical(stripped):
@@ -388,7 +396,7 @@ def parse_fountain(text: str, lang: str = "en") -> list[ParsedScene]:
             set_name=parsed["set_name"],
             time_of_day=parsed["time_of_day"],
             body_lines=current_body[:],
-            characters=list(set(current_chars)),
+            characters=list(dict.fromkeys(current_chars)),
             page_eighths=eighths,
             has_dual_dialogue=dual_dialogue,
             is_montage=is_montage,

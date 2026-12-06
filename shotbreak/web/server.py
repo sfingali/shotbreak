@@ -6,12 +6,11 @@ layer directly, and no route contains business logic beyond translating an
 HTTP request into a service call and a service result into a response. This
 is what keeps `web/` genuinely optional.
 
-Configured via two environment variables, read once at import time, since
-uvicorn imports this module by dotted path (`shotbreak.web.server:app`) and
-can't otherwise be handed constructor args:
+Configured via environment variables:
 
   SHOTBREAK_DATA_DIR    default "./data"
   SHOTBREAK_CONFIG_PATH default "config.yaml"
+  SHOTBREAK_API_KEY     optional shared key for X-API-Key auth on /api/*
 """
 
 from __future__ import annotations
@@ -21,17 +20,28 @@ import secrets
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import yaml
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from shotbreak.core import service
+from shotbreak.core.mms_export import ExperimentalFormatError
 
 DATA_DIR = Path(os.environ.get("SHOTBREAK_DATA_DIR", "./data"))
 CONFIG_PATH = Path(os.environ.get("SHOTBREAK_CONFIG_PATH", "config.yaml"))
@@ -50,15 +60,17 @@ app.mount("/static", StaticFiles(directory=str(_WEB_DIR / "static")), name="stat
 def _not_found(exc: ValueError) -> HTTPException:
     return HTTPException(status_code=404, detail=str(exc))
 
+
 def _require_api_key(request: Request) -> None:
-    """Protect config endpoints.
+    """Protect /api/* endpoints.
 
     If SHOTBREAK_API_KEY is configured, require an X-API-Key header.
     Otherwise, only allow loopback clients (plus TestClient).
     """
-    if API_KEY:
+    configured_key = API_KEY or os.environ.get("SHOTBREAK_API_KEY", "")
+    if configured_key:
         supplied = request.headers.get("x-api-key", "")
-        if not secrets.compare_digest(supplied, API_KEY):
+        if not secrets.compare_digest(supplied, configured_key):
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
         return
 
@@ -98,6 +110,11 @@ class ExportRequest(BaseModel):
     strict: bool = False
 
 
+class DescriptionRequest(BaseModel):
+    provider: str | None = None
+    scene_ids: list[int] | None = None
+
+
 # ---------------------------------------------------------------------------
 # SPA
 # ---------------------------------------------------------------------------
@@ -128,16 +145,16 @@ def index(request: Request, project_id: int | None = None):
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/projects")
+@app.get("/api/projects", dependencies=[Depends(_require_api_key)])
 def api_list_projects():
     return service.list_projects(data_dir=DATA_DIR)
 
 
-@app.post("/api/projects")
+@app.post("/api/projects", dependencies=[Depends(_require_api_key)])
 async def api_import_project(
-    file: UploadFile = File(...),
-    name: str | None = Form(None),
-    lang: str = Form("en"),
+    file: Annotated[UploadFile, File()],
+    name: Annotated[str | None, Form()] = None,
+    lang: Annotated[str, Form()] = "en",
 ):
     """Upload a screenplay and import it as a new project."""
     uploads_dir = DATA_DIR / "uploads"
@@ -163,6 +180,8 @@ async def api_import_project(
     except (
         FileNotFoundError,
         NotImplementedError,
+        UnicodeDecodeError,
+        zipfile.BadZipFile,
         ValueError,
         AttributeError,
         sqlite3.Error,
@@ -171,7 +190,7 @@ async def api_import_project(
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.get("/api/projects/{project_id}")
+@app.get("/api/projects/{project_id}", dependencies=[Depends(_require_api_key)])
 def api_get_project(project_id: int):
     try:
         return service.get_project(project_id, data_dir=DATA_DIR)
@@ -184,12 +203,12 @@ def api_get_project(project_id: int):
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/projects/{project_id}/scenes")
+@app.get("/api/projects/{project_id}/scenes", dependencies=[Depends(_require_api_key)])
 def api_list_scenes(project_id: int, page: int = 1, page_size: int = 50):
     return service.list_scenes(project_id, page=page, page_size=page_size, data_dir=DATA_DIR)
 
 
-@app.get("/api/projects/{project_id}/scenes/{scene_id}")
+@app.get("/api/projects/{project_id}/scenes/{scene_id}", dependencies=[Depends(_require_api_key)])
 def api_get_scene(project_id: int, scene_id: int):
     try:
         return service.get_scene(project_id, scene_id, data_dir=DATA_DIR)
@@ -202,12 +221,12 @@ def api_get_scene(project_id: int, scene_id: int):
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/projects/{project_id}/elements")
+@app.get("/api/projects/{project_id}/elements", dependencies=[Depends(_require_api_key)])
 def api_list_elements(project_id: int, category: str | None = None):
     return service.list_elements(project_id, category=category, data_dir=DATA_DIR)
 
 
-@app.get("/api/projects/{project_id}/elements/{elem_id}")
+@app.get("/api/projects/{project_id}/elements/{elem_id}", dependencies=[Depends(_require_api_key)])
 def api_get_element(project_id: int, elem_id: int):
     try:
         return service.get_element(project_id, elem_id, data_dir=DATA_DIR)
@@ -215,7 +234,7 @@ def api_get_element(project_id: int, elem_id: int):
         raise _not_found(e)
 
 
-@app.put("/api/projects/{project_id}/elements/{elem_id}")
+@app.put("/api/projects/{project_id}/elements/{elem_id}", dependencies=[Depends(_require_api_key)])
 def api_update_element(project_id: int, elem_id: int, body: ElementUpdate):
     try:
         return service.update_element(
@@ -230,7 +249,7 @@ def api_update_element(project_id: int, elem_id: int, body: ElementUpdate):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/api/projects/{project_id}/breakdown/run")
+@app.post("/api/projects/{project_id}/breakdown/run", dependencies=[Depends(_require_api_key)])
 def api_run_breakdown(project_id: int, body: BreakdownRunRequest, background_tasks: BackgroundTasks):
     """Kicks off service.run_breakdown() in the background (Starlette runs a
     sync background task in its threadpool, so this doesn't block the event
@@ -252,7 +271,7 @@ def api_run_breakdown(project_id: int, body: BreakdownRunRequest, background_tas
     return {"status": "started", "project_id": project_id, "passes": body.passes}
 
 
-@app.get("/api/projects/{project_id}/breakdown/status")
+@app.get("/api/projects/{project_id}/breakdown/status", dependencies=[Depends(_require_api_key)])
 def api_breakdown_status(project_id: int):
     status = service.get_latest_breakdown_status(project_id, data_dir=DATA_DIR)
     if status is None:
@@ -265,12 +284,12 @@ def api_breakdown_status(project_id: int):
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/projects/{project_id}/settings")
+@app.get("/api/projects/{project_id}/settings", dependencies=[Depends(_require_api_key)])
 def api_list_settings(project_id: int, scope: str | None = None):
     return service.list_settings(project_id, scope=scope, data_dir=DATA_DIR)
 
 
-@app.post("/api/projects/{project_id}/settings")
+@app.post("/api/projects/{project_id}/settings", dependencies=[Depends(_require_api_key)])
 def api_upsert_setting(project_id: int, body: SettingUpsert):
     return service.update_setting(
         project_id, body.scope, body.scope_key, body.key, body.value, data_dir=DATA_DIR
@@ -282,7 +301,7 @@ def api_upsert_setting(project_id: int, body: SettingUpsert):
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/projects/{project_id}/continuity/breaks")
+@app.get("/api/projects/{project_id}/continuity/breaks", dependencies=[Depends(_require_api_key)])
 def api_continuity_breaks(project_id: int, status: str | None = "open"):
     return service.list_continuity_breaks(project_id, data_dir=DATA_DIR, status=status)
 
@@ -292,7 +311,7 @@ def api_continuity_breaks(project_id: int, status: str | None = "open"):
 # ---------------------------------------------------------------------------
 
 
-@app.post("/api/projects/{project_id}/export")
+@app.post("/api/projects/{project_id}/export", dependencies=[Depends(_require_api_key)])
 def api_export(project_id: int, body: ExportRequest):
     output_dir = EXPORTS_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -328,10 +347,15 @@ def api_export(project_id: int, body: ExportRequest):
             out_path = output_dir / f"{stem}_breakdown.pdf"
             out_path.write_bytes(data)
             return {"files": [str(out_path)], "warnings": []}
+    except ExperimentalFormatError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except ImportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
     raise HTTPException(status_code=400, detail=f"Unknown export format '{body.format}'")
+
 
 # Mount exports dir for download links
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -343,12 +367,10 @@ app.mount("/exports", StaticFiles(directory=str(EXPORTS_DIR)), name="exports")
 # ---------------------------------------------------------------------------
 
 
-class DescriptionRequest(BaseModel):
-    provider: str = "deepseek"
-    scene_ids: list[int] | None = None
-
-
-@app.post("/api/projects/{project_id}/elements/{elem_id}/bible")
+@app.post(
+    "/api/projects/{project_id}/elements/{elem_id}/bible",
+    dependencies=[Depends(_require_api_key)],
+)
 def api_generate_bible(project_id: int, elem_id: int, body: DescriptionRequest):
     try:
         return service.generate_character_bible(
@@ -359,7 +381,10 @@ def api_generate_bible(project_id: int, elem_id: int, body: DescriptionRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/api/projects/{project_id}/elements/{elem_id}/describe")
+@app.post(
+    "/api/projects/{project_id}/elements/{elem_id}/describe",
+    dependencies=[Depends(_require_api_key)],
+)
 def api_generate_scene_descriptions(project_id: int, elem_id: int, body: DescriptionRequest):
     try:
         return service.generate_scene_descriptions(
@@ -398,7 +423,7 @@ def api_save_config(body: dict):
     return {"status": "saved", "path": str(CONFIG_PATH)}
 
 
-@app.get("/api/providers")
+@app.get("/api/providers", dependencies=[Depends(_require_api_key)])
 def api_list_providers():
     """Return parsed provider list (name, kind, model) without exposing API keys."""
     providers = []
@@ -415,6 +440,6 @@ def api_list_providers():
                 "base_url": pc.get("base_url", ""),
                 "has_key": bool(pc.get("api_key", "") and pc["api_key"] not in ("", "placeholder")),
             })
-    except Exception:
+    except (OSError, yaml.YAMLError):
         pass
     return {"providers": providers, "default": default}

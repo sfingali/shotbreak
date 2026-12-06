@@ -7,7 +7,9 @@ or the LLM layer directly — they all go through this module.
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from pathlib import Path
 
 from shotbreak.core import db as _db
@@ -50,22 +52,54 @@ def import_script(
     else:
         script_format = "fountain"  # best guess
 
-    # Read raw text
-    raw_text = path.read_text(encoding="utf-8")
-
-    # Parse scenes
+    # Read & parse according to format (avoid read_text on binary .fadein ZIPs / .pdf)
     if script_format == "fountain":
+        raw_text = path.read_text(encoding="utf-8")
         scenes = _parse_fountain(raw_text, lang=lang)
     elif script_format == "fdx":
         from fdx_parser import parse_fdx as _parse_fdx
 
+        raw_text = path.read_text(encoding="utf-8")
         scenes = _parse_fdx(raw_text)
     elif script_format == "fadein":
-        from shotbreak.core.fadein_parser import parse_fadein as _parse_fadein
+        from fadein_parser import parse_fadein_bytes as _parse_fadein_bytes
 
-        scenes = _parse_fadein(raw_text)
+        from shotbreak.core.fadein_parser import parse_fadein as _parse_fadein_xml
+
+        raw_bytes = path.read_bytes()
+        if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+            scenes = _parse_fadein_bytes(raw_bytes)
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                names = zf.namelist()
+                doc_name = (
+                    "document.xml"
+                    if "document.xml" in names
+                    else next((n for n in names if n.lower().endswith(".xml")), "")
+                )
+                raw_text = (
+                    zf.read(doc_name).decode("utf-8", errors="replace")
+                    if doc_name
+                    else ""
+                )
+        else:
+            raw_text = raw_bytes.decode("utf-8")
+            scenes = _parse_fadein_xml(raw_text)
     else:
-        raise NotImplementedError("PDF parser not yet implemented")
+        try:
+            from pdf_import import parse_pdf as _parse_pdf
+        except ImportError as exc:
+            raise NotImplementedError("PDF parser requires open-fdx-toolkit pdf_import") from exc
+        try:
+            scenes = _parse_pdf(str(path))
+        except ImportError as exc:
+            raise NotImplementedError(
+                "PDF import requires pymupdf. Install it with: pip install 'shotbreak[pdf]'"
+            ) from exc
+        except RuntimeError as exc:
+            raise ValueError(f"Failed to read PDF '{path.name}': {exc}") from exc
+        raw_text = "\n\n".join(
+            f"{s.slugline}\n" + "\n".join(s.body_lines) for s in scenes
+        )
 
     # Database
     db_path = Path(data_dir) / "shotbreak.db"
@@ -128,7 +162,7 @@ def import_script(
         "project_name": project_name,
         "script_format": script_format,
         "scene_count": len(scenes),
-        "characters_found": len(set(c for s in scenes for c in s.characters)),
+        "characters_found": len({c for s in scenes for c in s.characters}),
         "flashbacks_found": sum(1 for s in scenes if s.narrative_position_hint == "flashback"),
         "flashforwards_found": sum(1 for s in scenes if s.narrative_position_hint == "flashforward"),
         "auto_numbered": sum(1 for s in scenes if s.scene_number_source == "auto"),
@@ -254,8 +288,10 @@ def export_mms(
                 "(see docs/format-sex.md)."
             )
 
+        from pyoms import sex_builder as _sex_builder
         from pyoms.models import Category, Element, Scene, Schedule, Slugline
-        from pyoms.sex_builder import build_sex
+
+        build_sex = _sex_builder.build_sex
 
         project = conn.execute(
             "SELECT name FROM project WHERE id = ?", (project_id,)
@@ -283,10 +319,41 @@ def export_mms(
 
         schedule = Schedule(title=project["name"])
 
-        mms_categories = list(_mms_export.CONFIRMED_MMS_CATEGORIES)
+        # Align/pad to the 23 standard MMS categories expected by pyoms.sex_builder
+        # so category flag indices (and FLAG_SYNOPSIS=23 on older pyoms) never shift.
+        standard_cats = list(getattr(_sex_builder, "DEFAULT_CATEGORIES", [])[:23]) or [
+            "Cast Members", "Background Actors", "Stunts", "Vehicles", "Props",
+            "Camera", "Special Effects", "Wardrobe", "Makeup/Hair", "Animals",
+            "Animal Wrangler", "Music", "Sound", "Art Department", "Set Dressing",
+            "Greenery", "Special Equipment", "Security", "Additional Labor",
+            "Visual Effects", "Mechanical Effects", "Miscellaneous", "Notes",
+        ]
+        standard_cat_set = set(standard_cats)
+        pyoms_category_map = {
+            "cast": "Cast Members",
+            "background": "Background Actors",
+            "stunts": "Stunts",
+            "vehicles": "Vehicles",
+            "props": "Props",
+            "practical_fx": "Special Effects",
+            "wardrobe": "Wardrobe",
+            "makeup_hair": "Makeup/Hair",
+            "animals": "Animals",
+            "music": "Music",
+            "sound": "Sound",
+            "set_dressing": "Set Dressing",
+            "greenery": "Greenery",
+            "special_equipment": "Special Equipment",
+            "vfx": "Visual Effects",
+            "weapons": "Props",
+            "locations": "Locations",
+            "notes": "Notes",
+        }
+
+        mms_categories = list(standard_cats)
         seen_categories = set(mms_categories)
         for elem in element_rows:
-            mms_cat = _mms_export.DB_CATEGORY_TO_MMS.get(
+            mms_cat = pyoms_category_map.get(
                 elem["category"], elem["category"].replace("_", " ").title()
             )
             if mms_cat not in seen_categories:
@@ -296,16 +363,12 @@ def export_mms(
         for cat_name in mms_categories:
             schedule.add_category(Category(
                 name=cat_name,
-                type=(
-                    "standard"
-                    if cat_name in _mms_export.CONFIRMED_MMS_CATEGORIES
-                    else "custom"
-                ),
+                type=("standard" if cat_name in standard_cat_set else "custom"),
             ))
 
         elements_by_db_id: dict[int, Element] = {}
         for elem in element_rows:
-            mms_cat = _mms_export.DB_CATEGORY_TO_MMS.get(
+            mms_cat = pyoms_category_map.get(
                 elem["category"], elem["category"].replace("_", " ").title()
             )
             pyoms_element = Element(
@@ -431,7 +494,7 @@ def get_run_status(run_id: int, data_dir: str | Path = "./data") -> dict:
 def generate_character_bible(
     project_id: int,
     element_id: int,
-    provider_name: str = "deepseek",
+    provider_name: str | None = None,
     data_dir: str | Path = "./data",
     config_path: str | Path = "config.yaml",
 ) -> dict:
@@ -440,15 +503,16 @@ def generate_character_bible(
     from shotbreak.core import description_engine as _de
 
     cfg = _config.load_config(config_path)
+    resolved_provider = provider_name or _config.get_pass_provider(cfg, "bible")
     db_path = Path(data_dir) / "shotbreak.db"
     conn = _db.get_db(db_path)
-    return _de.build_character_bible(conn, cfg, project_id, element_id, provider_name)
+    return _de.build_character_bible(conn, cfg, project_id, element_id, resolved_provider)
 
 
 def generate_scene_descriptions(
     project_id: int,
     element_id: int,
-    provider_name: str = "deepseek",
+    provider_name: str | None = None,
     scene_ids: list[int] | None = None,
     data_dir: str | Path = "./data",
     config_path: str | Path = "config.yaml",
@@ -458,10 +522,11 @@ def generate_scene_descriptions(
     from shotbreak.core import description_engine as _de
 
     cfg = _config.load_config(config_path)
+    resolved_provider = provider_name or _config.get_pass_provider(cfg, "scene_descriptions")
     db_path = Path(data_dir) / "shotbreak.db"
     conn = _db.get_db(db_path)
     return _de.render_scene_descriptions(
-        conn, cfg, project_id, element_id, provider_name, scene_ids=scene_ids,
+        conn, cfg, project_id, element_id, resolved_provider, scene_ids=scene_ids,
     )
 
 

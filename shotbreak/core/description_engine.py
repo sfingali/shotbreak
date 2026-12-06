@@ -20,12 +20,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, field
 
 from shotbreak.core import continuity as _continuity
 from shotbreak.core import settings as _settings
 from shotbreak.core.llm import provider as llm_provider
-
 
 BIBLE_SCHEMA = {
     "type": "object",
@@ -175,10 +173,17 @@ def build_character_bible(
 
     # Collect inherited settings from all locations this character appears in
     settings_text_parts = []
-    for loc in sorted(all_locations):
-        ctx = _settings_context(conn, project_id, loc)
+    if all_locations:
+        for loc in sorted(all_locations):
+            ctx = _settings_context(conn, project_id, loc)
+            if ctx:
+                settings_text_parts.append(ctx)
+            _settings.link_effective_settings(conn, project_id, "element", element_id, location=loc)
+    else:
+        ctx = _settings_context(conn, project_id, None)
         if ctx:
             settings_text_parts.append(ctx)
+        _settings.link_effective_settings(conn, project_id, "element", element_id)
     settings_text = "\n\n".join(settings_text_parts)
 
     # Phase A: Bible Construction
@@ -210,15 +215,22 @@ def build_character_bible(
     bible_data = json.loads(response.text)
 
     # Write bible as physical_description (scene_id=NULL = bible entry)
+    max_ver_row = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS max_ver FROM physical_description WHERE element_id=? AND scene_id IS NULL",
+        (element_id,),
+    ).fetchone()
+    next_version = (max_ver_row["max_ver"] if max_ver_row else 0) + 1
+
     conn.execute("UPDATE physical_description SET is_current=0 WHERE element_id=? AND scene_id IS NULL AND is_current=1", (element_id,))
 
     cur = conn.execute(
         """INSERT INTO physical_description
            (element_id, scene_id, description_type, content, is_inferred, bias_flag, version, is_approved, is_current, generation_metadata)
-           VALUES (?, NULL, 'bible', ?, 0, 0, 1, 0, 1, ?)""",
+           VALUES (?, NULL, 'bible', ?, 0, 0, ?, 0, 1, ?)""",
         (
             element_id,
             json.dumps(bible_data),
+            next_version,
             json.dumps({"provider": provider_name, "model": config.get("providers", {}).get(provider_name, {}).get("model"), "tokens_in": response.input_tokens, "tokens_out": response.output_tokens}),
         ),
     )
@@ -226,10 +238,10 @@ def build_character_bible(
     conn.commit()
 
     # Write unspecified_fields as continuity_breaks requiring human review
-    for field in bible_data.get("unspecified_fields", []):
+    for unspec_field in bible_data.get("unspecified_fields", []):
         conn.execute(
             "INSERT INTO continuity_break (element_id, scene_id, break_type, description) VALUES (?, NULL, 'inferred_pending_review', ?)",
-            (element_id, f"Bible: unspecified_field '{field}' — no script basis. Must be provided by human before image generation."),
+            (element_id, f"Bible: unspecified_field '{unspec_field}' — no script basis. Must be provided by human before image generation."),
         )
     conn.commit()
 
@@ -312,15 +324,25 @@ def render_scene_descriptions(
                 results.append({"scene_id": row["id"], "description_id": existing["id"], "status": "skipped (existing)"})
                 continue
 
-            # Gather settings context for this scene's location
+            # Gather settings context for this scene's location and record dependencies
             settings_ctx = _settings_context(conn, project_id, row["location"])
+            _settings.link_effective_settings(conn, project_id, "scene", row["id"], location=row["location"])
 
-            # Get previous continuity state for this element+thread
+            # Get previous continuity state for this element+thread in story_order
+            cur_order = row["story_order"] if row["story_order"] is not None else row["id"]
             prev_state_row = conn.execute(
-                """SELECT state_json FROM continuity_state
-                   WHERE element_id=? AND scene_id < ? AND story_thread_id=?
-                   ORDER BY scene_id DESC LIMIT 1""",
-                (element_id, row["id"], row["story_thread_id"] or 1),
+                """SELECT cs.state_json
+                   FROM continuity_state cs
+                   JOIN scene s ON s.id = cs.scene_id
+                   WHERE cs.element_id = ?
+                     AND cs.story_thread_id = ?
+                     AND (
+                         COALESCE(s.story_order, s.id) < ?
+                         OR (COALESCE(s.story_order, s.id) = ? AND cs.scene_id < ?)
+                     )
+                   ORDER BY COALESCE(s.story_order, s.id) DESC, cs.scene_id DESC, cs.id DESC
+                   LIMIT 1""",
+                (element_id, row["story_thread_id"] or 1, cur_order, cur_order, row["id"]),
             ).fetchone()
             prev_state_text = prev_state_row["state_json"] if prev_state_row else "{}"
 
@@ -357,15 +379,22 @@ def render_scene_descriptions(
             is_inferred = 1 if data.get("inference_tier") == "implied" else 0
             bias_flag = 1 if data.get("inference_tier") == "archetypal_default" else 0
 
+            max_scene_ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM physical_description WHERE element_id=? AND scene_id=?",
+                (element_id, row["id"]),
+            ).fetchone()
+            next_scene_version = (max_scene_ver_row["max_ver"] if max_scene_ver_row else 0) + 1
+
             cur = conn.execute(
                 """INSERT INTO physical_description
                    (element_id, scene_id, bible_version_id, description_type, content,
                     is_inferred, bias_flag, version, is_current, is_approved, generation_metadata)
-                   VALUES (?, ?, ?, 'scene_description', ?, ?, ?, 1, 1, 0, ?)""",
+                   VALUES (?, ?, ?, 'scene_description', ?, ?, ?, ?, 1, 0, ?)""",
                 (
                     element_id, row["id"], bible_id,
                     json.dumps(data),
                     is_inferred, bias_flag,
+                    next_scene_version,
                     json.dumps({"provider": provider_name, "model": config.get("providers", {}).get(provider_name, {}).get("model", ""), "tokens_in": response.input_tokens, "tokens_out": response.output_tokens}),
                 ),
             )
@@ -393,7 +422,7 @@ def render_scene_descriptions(
             conn.commit()
             results.append({"scene_id": row["id"], "description_id": cur.lastrowid, "status": "rendered"})
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             errors.append({"scene_id": row["id"], "error": str(exc)})
 
     return {
