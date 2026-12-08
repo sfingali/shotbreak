@@ -101,6 +101,11 @@ def import_script(
             f"{s.slugline}\n" + "\n".join(s.body_lines) for s in scenes
         )
 
+    # Skip omitted scenes (e.g. Fade In omitted="1" or literal OMITTED headings)
+    # so LLM breakdown passes don't waste tokens on cut scenes.
+    omitted_skipped = sum(1 for sc in scenes if getattr(sc, "omitted", False))
+    scenes = [sc for sc in scenes if not getattr(sc, "omitted", False)]
+
     # Database
     db_path = Path(data_dir) / "shotbreak.db"
     conn = _db.get_db(db_path)
@@ -166,6 +171,7 @@ def import_script(
         "flashbacks_found": sum(1 for s in scenes if s.narrative_position_hint == "flashback"),
         "flashforwards_found": sum(1 for s in scenes if s.narrative_position_hint == "flashforward"),
         "auto_numbered": sum(1 for s in scenes if s.scene_number_source == "auto"),
+        "omitted_skipped": omitted_skipped,
         "db_path": str(db_path),
     }
 

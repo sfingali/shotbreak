@@ -786,3 +786,30 @@ class TestWebApi:
         )
         assert resp.status_code == 400
         shotbreak_db.close_db()
+
+
+    def test_import_fadein_skips_omitted_scenes(self, tmp_path):
+        import zipfile
+
+        from shotbreak.core import service
+
+        shotbreak_db.close_db()
+        doc = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<document type="Open Screenplay Format document" version="30">'
+            "<paragraphs>"
+            '<para number="1"><style basestyle="Scene Heading"/><text>INT. OFFICE - DAY</text></para>'
+            '<para><style basestyle="Action"/><text>Alex works.</text></para>'
+            '<para number="2" omitted="1"><style basestyle="Scene Heading"/>'
+            "<text>EXT. STREET - NIGHT</text></para>"
+            '<para number="3"><style basestyle="Scene Heading"/><text>OMITTED</text></para>'
+            "</paragraphs></document>"
+        )
+        fadein_path = tmp_path / "draft.fadein"
+        with zipfile.ZipFile(fadein_path, "w") as zf:
+            zf.writestr("document.xml", doc)
+
+        res = service.import_script(fadein_path, data_dir=tmp_path)
+        assert res["scene_count"] == 1
+        assert res["omitted_skipped"] == 2
+        shotbreak_db.close_db()
